@@ -136,11 +136,11 @@ function normalizeHeaderText(s) {
 // 静岡中央銀行・富士宮信用金庫など、ネットバンキングの明細ダウンロードは「年月日/お支払金額/お預り金額/差引残高」
 // のような独自の列名を使うことが多いため、そうした表記もまとめて認識できるようにする。
 const HEADER_ALIASES = {
-  date: ['日付', '年月日', '取引日'],
+  date: ['日付', '年月日', '取引日', '通帳表記日付'],
   description: ['摘要', '取引内容', 'お取引内容'],
-  withdrawal: ['出金額', '支払い金額', 'お支払い金額', 'お支払金額'],
-  deposit: ['入金額', '預り金額', 'お預り金額', 'お預かり金額'],
-  balance: ['残高', '差引残高', '差引き残高', '差引残高（円）'],
+  withdrawal: ['出金額', '支払い金額', 'お支払い金額', 'お支払金額', 'お支払い金額（出金）', 'お支払金額（出金）', '支払金額（出金）'],
+  deposit: ['入金額', '預り金額', 'お預り金額', 'お預かり金額', 'お預り金額（入金）', 'お預かり金額（入金）', '預入金額（入金）'],
+  balance: ['残高', '差引残高', '差引き残高', '差し引き残高', '差引残高（円）'],
 };
 const NORMALIZED_HEADER_ALIASES = Object.fromEntries(
   Object.entries(HEADER_ALIASES).map(([role, aliases]) => [role, aliases.map(normalizeHeaderText)]),
@@ -217,4 +217,29 @@ export async function parseBankStatementXlsx(arrayBuffer) {
     results.push({ date, description, withdrawal, deposit, balance });
   }
   return results;
+}
+
+/**
+ * 銀行の「取引明細一覧」xlsxの先頭のメタ行(銀行名・口座番号など)を読む。
+ * 例: ['銀行名','静岡銀行…','預金種目','…','店番','274','口座番号','0936221']
+ * 見つからなければ空文字を返す(従来のxlsxには影響しない)。
+ * @returns {Promise<{bankName:string, accountNumber:string}>}
+ */
+export async function readBankStatementMeta(arrayBuffer) {
+  const files = await readZipEntries(arrayBuffer, ['xl/worksheets/sheet1.xml', 'xl/sharedStrings.xml']);
+  const sheetXml = files['xl/worksheets/sheet1.xml'];
+  if (!sheetXml) return { bankName: '', accountNumber: '' };
+  const rows = parseSheetRows(sheetXml, parseSharedStrings(files['xl/sharedStrings.xml']));
+  let bankName = '';
+  let accountNumber = '';
+  for (const row of rows.slice(0, 6)) {
+    const cells = Object.keys(row).sort((a, b) => a.length - b.length || a.localeCompare(b)).map((k) => String(row[k] ?? '').trim());
+    cells.forEach((v, i) => {
+      const label = normalizeHeaderText(v);
+      const next = cells.slice(i + 1).find((x) => x !== '') || '';
+      if (label === '銀行名' && !bankName) bankName = next;
+      if (label === '口座番号' && !accountNumber) accountNumber = next.replace(/\D/g, '');
+    });
+  }
+  return { bankName, accountNumber };
 }

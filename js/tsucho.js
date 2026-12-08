@@ -10,7 +10,7 @@ import {
   getRealEstateData, listBackupSnapshots, restoreFromBackup,
 } from './storage.js';
 import { getApiKey, setApiKey, hasApiKey } from './settings.js';
-import { isBankStatementXlsx, parseBankStatementXlsx } from './xlsxReader.js';
+import { isBankStatementXlsx, parseBankStatementXlsx, readBankStatementMeta } from './xlsxReader.js';
 import { analyzeBankStatementDocument } from './tsuchoAnalyzer.js';
 import { classifyTsuchoTxn, TSUCHO_CATEGORY_OPTIONS, TSUCHO_TAX_OPTIONS, defaultTaxForCategory } from './tsuchoRules.js';
 import { downloadXlsx } from './xlsxWriter.js';
@@ -1490,6 +1490,15 @@ export function initTsucho(root, sidebarRoot) {
           throw new Error('xlsxの列(日付/摘要/出金額/入金額/残高)が見つかりませんでした。銀行の明細エクスポート形式をご確認ください。');
         }
         rawTxns = await parseBankStatementXlsx(buf);
+        // 取引明細一覧は先頭に口座番号があるので、既知の口座と番号が一致すれば決済口座を自動判定する。
+        try {
+          const meta = await readBankStatementMeta(buf);
+          const normNo = (x) => String(x || '').replace(/\D/g, '').replace(/^0+/, '');
+          if (meta.accountNumber && !entry.bankAccountName) {
+            const hit = getKnownAccounts().find((a) => normNo(a.accountNumber) && normNo(a.accountNumber) === normNo(meta.accountNumber));
+            if (hit) entry.bankAccountName = hit.name;
+          }
+        } catch (e) { console.warn('xlsxの口座番号を読めませんでした', e); }
       } else if (lower.endsWith('.csv')) {
         const text = await file.text();
         rawTxns = parseCsvBankStatement(text);
