@@ -32,6 +32,22 @@ function baseNameOf(fileName) {
   return String(fileName || '').replace(/\.[^./\\]+$/, '');
 }
 
+/**
+ * Excel書き出しのファイル名の元を「銀行名_口座名_口座番号」にする(口座名に銀行名・口座番号が入っていれば重複させない)。
+ * 例: 静岡中央銀行法人 → 静岡中央銀行法人_1018094
+ */
+function exportLabelOf(label) {
+  const name = String(label || '').trim();
+  const acct = getKnownAccounts().find((a) => a.name === name);
+  const no = String(acct?.accountNumber || '').trim();
+  const bank = bankNameOf(name);
+  const parts = [];
+  if (bank && bank !== NO_BANK_LABEL && !name.startsWith(bank)) parts.push(bank);
+  parts.push(name);
+  if (no && !name.includes(no)) parts.push(no);
+  return parts.join('_').replace(/[\/:*?"<>|]/g, '-').replace(/\s+/g, '_');
+}
+
 function fileToDataUrl(file) {
   return new Promise((resolve) => {
     const reader = new FileReader();
@@ -1966,7 +1982,7 @@ export function initTsucho(root, sidebarRoot) {
     const rows = filteredBankRecords();
     if (!rows.length) { alert('保存する明細がありません。'); return; }
     const period = state.from || state.to ? `_${state.from || '-'}_${state.to || '-'}` : '';
-    const label = state.selectedAccount || state.selectedBankGroup;
+    const label = exportLabelOf(state.selectedAccount || state.selectedBankGroup);
     downloadXlsx(`${label}${period}.xlsx`, EXPORT_HEADERS, rows.map(rowToExportArray));
   });
 
