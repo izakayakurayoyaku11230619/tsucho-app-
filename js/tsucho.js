@@ -499,6 +499,7 @@ export function initTsucho(root, sidebarRoot) {
             <label class="field" style="flex:0 0 auto"><span>開始日</span><input type="date" id="tsucho-from"></label>
             <label class="field" style="flex:0 0 auto"><span>終了日</span><input type="date" id="tsucho-to"></label>
             <button type="button" class="btn btn-primary" id="tsucho-export-bank">⇩ この銀行の明細をExcelで保存</button>
+            <button type="button" class="btn" id="tsucho-export-houjin">⇩ 法人の預金口座だけまとめてExcelで保存</button>
           </div>
           <div id="tsucho-bank-summary"></div>
           <div id="tsucho-bank-sources"></div>
@@ -1967,6 +1968,19 @@ export function initTsucho(root, sidebarRoot) {
     const period = state.from || state.to ? `_${state.from || '-'}_${state.to || '-'}` : '';
     const label = state.selectedAccount || state.selectedBankGroup;
     downloadXlsx(`${label}${period}.xlsx`, EXPORT_HEADERS, rows.map(rowToExportArray));
+  });
+
+  // 法人の預金口座(借入金の返済表は除く)の明細だけを、開始日〜終了日の範囲でまとめて1つのExcelにする。
+  root.querySelector('#tsucho-export-houjin').addEventListener('click', () => {
+    const loanNames = new Set(getKnownAccounts().filter((a) => a.accountKind === '借入金').map((a) => a.name));
+    const rows = allBankRows()
+      .filter((r) => entityTypeOf(r.bankAccountName) === '法人' && !loanNames.has(r.bankAccountName))
+      .filter((r) => !state.from || r.date >= state.from)
+      .filter((r) => !state.to || r.date <= state.to)
+      .sort((a, b) => (a.bankAccountName || '').localeCompare(b.bankAccountName || '') || (a.date || '').localeCompare(b.date || ''));
+    if (!rows.length) { alert('法人の預金口座の明細がありません。'); return; }
+    const period = state.from || state.to ? `_${state.from || '-'}_${state.to || '-'}` : '';
+    downloadXlsx(`法人_預金口座${period}.xlsx`, EXPORT_HEADERS, rows.map(rowToExportArray));
   });
 
   function renderAll() {
