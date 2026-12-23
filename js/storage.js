@@ -3,9 +3,10 @@
 // 読み書きの窓口(getTsuchoRecords等)は今まで通り完全に同期のまま(メモリ内キャッシュを返すだけ)に
 // することで、storage.js以外のファイルは無改修で動く。実際のFirestoreへの書き込みは裏で非同期に行う。
 import {
-  collection, doc, getDocs, getDoc, setDoc, writeBatch,
+  collection, doc, getDocs, getDoc, setDoc, writeBatch, runTransaction,
 } from 'https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore.js';
 import { db } from './firebaseClient.js';
+import { diffRecords, mergeAccountList, packRecords, localToday } from './storeLogic.js?v=20261224a';
 
 const KNOWN_ACCOUNTS_DOC = doc(db, 'meta', 'knownAccounts');
 const VERIFIED_BALANCES_DOC = doc(db, 'meta', 'verifiedBalances');
@@ -33,19 +34,27 @@ const MAX_BACKUPS_TO_KEEP = 30;
 // Firestore: 明細(TsuchoTxn)本体の永続化(records コレクション、1明細=1ドキュメント)
 // ---------------------------------------------------------------------------
 let recordsCache = null;
-let persistedIds = new Set(); // 直近でFirestoreに書き込み済みのドキュメントID(次回保存時の削除差分の計算用)
+// 直近でFirestoreにあると分かっている中身(ID→JSON文字列)。保存のとき、これと違う明細だけを書く。
+// 全件を書き直すと、無料枠を使ううえに、古いまま開いていた画面がほかの端末の新しい修正を戻してしまう。
+let persisted = new Map();
 
 // Firestoreのバッチ書き込みは1回あたり最大500件までなので、それより少なく分割して送る。
 const BATCH_CHUNK_SIZE = 400;
-async function commitInChunks(ops) {
+async function commitInChunks(ops, onChunkDone) {
   for (let i = 0; i < ops.length; i += BATCH_CHUNK_SIZE) {
+    const chunk = ops.slice(i, i + BATCH_CHUNK_SIZE);
     const batch = writeBatch(db);
-    for (const op of ops.slice(i, i + BATCH_CHUNK_SIZE)) {
+    for (const op of chunk) {
       if (op.type === 'set') batch.set(op.ref, op.data);
       else batch.delete(op.ref);
     }
     await batch.commit();
+    onChunkDone?.(chunk);
   }
+}
+
+function rememberPersisted(docs) {
+  persisted = new Map(docs.map((d) => [d.id, JSON.stringify(d.data())]));
 }
 
 /**
@@ -61,8 +70,9 @@ export async function initTsuchoStorage() {
       getDoc(REAL_ESTATE_DOC),
     ]);
     recordsCache = recordsSnap.docs.map((d) => d.data());
-    persistedIds = new Set(recordsSnap.docs.map((d) => d.id));
+    rememberPersisted(recordsSnap.docs);
     knownAccountsCache = knownSnap.exists() ? (knownSnap.data().list || []) : [];
+    knownAccountsBase = knownAccountsCache;
     verifiedBalancesCache = verifiedSnap.exists() ? (verifiedSnap.data().data || {}) : {};
     realEstateCache = realEstateSnap.exists() ? (realEstateSnap.data().data || null) : null;
   } catch (e) {
@@ -76,7 +86,7 @@ export async function initTsuchoStorage() {
   }
   // 起動のたびに、その日まだ日次バックアップを取っていなければ1つ取っておく(誤操作でデータが
   // 消えたときの復元用の保険。起動を遅らせないよう、完了を待たずに裏で実行する)。
-  writeBackupSnapshot('自動(日次)', { dailyKey: new Date().toISOString().slice(0, 10) });
+  writeBackupSnapshot('自動(日次)', { dailyKey: localToday() });
 }
 
 export function getTsuchoRecords() {
@@ -96,15 +106,38 @@ function persistRecordsDebounced() {
   }, 400);
 }
 
-async function persistRecordsNow() {
-  const snapshot = recordsCache;
-  const currentIds = new Set(snapshot.map((r) => r.id));
-  const ops = snapshot.map((r) => ({ type: 'set', ref: doc(RECORDS_COLLECTION, r.id), data: r }));
-  for (const oldId of persistedIds) {
-    if (!currentIds.has(oldId)) ops.push({ type: 'delete', ref: doc(RECORDS_COLLECTION, oldId) });
-  }
-  await commitInChunks(ops);
-  persistedIds = currentIds;
+// 保存は1本ずつ順番に行う。保存中に次の変更が来たら、終わってからもう一度差分を見る。
+let persistRunning = null;
+let persistAgain = false;
+function persistRecordsNow() {
+  if (persistRunning) { persistAgain = true; return persistRunning; }
+  persistRunning = (async () => {
+    try {
+      do {
+        persistAgain = false;
+        await persistDiffOnce();
+      } while (persistAgain);
+    } finally {
+      persistRunning = null;
+    }
+  })();
+  return persistRunning;
+}
+
+async function persistDiffOnce() {
+  const { sets, deletes } = diffRecords(recordsCache ?? [], persisted);
+  const ops = [
+    ...sets.map(({ record, json }) => ({ type: 'set', id: record.id, json, ref: doc(RECORDS_COLLECTION, record.id), data: record })),
+    ...deletes.map((id) => ({ type: 'delete', id, ref: doc(RECORDS_COLLECTION, id) })),
+  ];
+  if (!ops.length) return;
+  // 途中で失敗しても、書けた分だけを「保存済み」にする(残りは次の保存でもう一度送る)
+  await commitInChunks(ops, (chunk) => {
+    for (const op of chunk) {
+      if (op.type === 'set') persisted.set(op.id, op.json);
+      else persisted.delete(op.id);
+    }
+  });
   await bumpSyncMarker();
 }
 
@@ -138,20 +171,36 @@ export function flushPendingWrites() {
 // Firestore: 決済口座リスト・通帳残高確認(小さいデータなので1ドキュメントにまとめて保存)
 // ---------------------------------------------------------------------------
 let knownAccountsCache = [];
+let knownAccountsBase = []; // 最後にサーバーと合わせたときの口座リスト(この端末で何を変えたかの計算用)
+let knownAccountsQueue = Promise.resolve();
 let verifiedBalancesCache = {};
 let realEstateCache = null;
 
 function saveKnownAccountsNow(list) {
   knownAccountsCache = list;
-  setDoc(KNOWN_ACCOUNTS_DOC, { list }).catch((e) => {
+  // サーバーの今のリストに、この端末で変えた口座だけを当てはめる(ほかの端末の変更を消さない)
+  const wanted = JSON.parse(JSON.stringify(list));
+  knownAccountsQueue = knownAccountsQueue.then(async () => {
+    const base = knownAccountsBase;
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(KNOWN_ACCOUNTS_DOC);
+      const server = snap.exists() ? (snap.data().list || []) : [];
+      tx.set(KNOWN_ACCOUNTS_DOC, { list: mergeAccountList(base, wanted, server) });
+    });
+    knownAccountsBase = wanted;
+  }).catch((e) => {
     console.error('tsucho-app: 保存に失敗しました(known-accounts)', e);
     alert(`保存に失敗しました(known-accounts): ${e?.code || ''} ${e?.message || e}`);
   });
 }
 
-function saveVerifiedBalancesNow(data) {
+// onlyKey を渡すと、その口座の分だけを書く(ほかの端末で確かめた口座の残高を戻さない)
+function saveVerifiedBalancesNow(data, onlyKey) {
   verifiedBalancesCache = data;
-  setDoc(VERIFIED_BALANCES_DOC, { data }).catch((e) => {
+  const write = onlyKey
+    ? setDoc(VERIFIED_BALANCES_DOC, { data: { [onlyKey]: data[onlyKey] } }, { merge: true })
+    : setDoc(VERIFIED_BALANCES_DOC, { data });
+  write.catch((e) => {
     console.error('tsucho-app: 保存に失敗しました(verified-balances)', e);
     alert(`保存に失敗しました(verified-balances): ${e?.code || ''} ${e?.message || e}`);
   });
@@ -162,32 +211,77 @@ function saveVerifiedBalancesNow(data) {
 // 起動のたびに1日1回の日次スナップショットを、また削除系の操作の直前にも自動でスナップショットを
 // backupsコレクションに保存しておく。バックアップの保存に失敗しても、本来の操作は止めない。
 // ---------------------------------------------------------------------------
+// 明細はFirestoreの1文書の上限(約1MB)を超えるので、backups/{id}/parts/{番号} に分けて入れる。
+// 親の文書は最後に書く(親があれば、中身は全部そろっている)。昔の控え(親に records がある形)も読める。
+const partRef = (id, n) => doc(db, 'backups', id, 'parts', String(n));
+
+/** @returns {Promise<boolean>} 控えが取れたら(または今日の分がもうあれば) true */
 async function writeBackupSnapshot(label, { dailyKey } = {}) {
+  // 直後に明細が書き換わっても、呼ばれた時点の中身を残す
+  const records = recordsCache ?? [];
+  const parts = packRecords(records);
+  const meta = {
+    label,
+    recordCount: records.length,
+    partCount: parts.length,
+    knownAccounts: knownAccountsCache,
+    verifiedBalances: verifiedBalancesCache,
+    realEstateData: realEstateCache,
+  };
   try {
     const id = dailyKey ? `daily-${dailyKey}` : `manual-${uid('bk')}`;
-    await setDoc(doc(BACKUPS_COLLECTION, id), {
-      createdAt: Date.now(),
-      label,
-      recordCount: (recordsCache ?? []).length,
-      records: recordsCache ?? [],
-      knownAccounts: knownAccountsCache,
-      verifiedBalances: verifiedBalancesCache,
-      realEstateData: realEstateCache,
-    });
+    // 日次は1日1回。開き直すたびに上書きすると、消してしまった後の状態で控えが塗り替わる
+    if (dailyKey && (await getDoc(doc(BACKUPS_COLLECTION, id))).exists()) return true;
+    for (let i = 0; i < parts.length; i += 1) await setDoc(partRef(id, i), { json: parts[i] });
+    await setDoc(doc(BACKUPS_COLLECTION, id), { createdAt: Date.now(), ...meta });
     pruneOldBackups();
+    return true;
   } catch (e) {
     console.error('tsucho-app: 自動バックアップの保存に失敗しました', e);
+    showBackupWarning(e);
+    return false;
   }
+}
+
+/** 控えが作れなかったことを画面の下に出す(作業は止めない)。 */
+function showBackupWarning(e) {
+  if (typeof document === 'undefined' || document.getElementById('tsucho-backup-warning')) return;
+  const box = document.createElement('div');
+  box.id = 'tsucho-backup-warning';
+  box.setAttribute('role', 'alert');
+  box.style.cssText = 'position:fixed;left:12px;right:12px;bottom:12px;z-index:998;background:#fef2f2;color:#991b1b;border:1px solid #fca5a5;border-radius:8px;padding:12px;font-size:14px;display:flex;gap:12px;align-items:center;justify-content:space-between;';
+  const text = document.createElement('span');
+  text.textContent = `自動の控えを保存できませんでした(${e?.code || e?.message || e})。明細はそのまま使えますが、間違えて消したときに戻せません。`;
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.textContent = '閉じる';
+  close.style.cssText = 'flex:none;padding:6px 12px;border:1px solid #991b1b;border-radius:6px;background:#fff;color:#991b1b;';
+  close.addEventListener('click', () => box.remove());
+  box.append(text, close);
+  document.body.appendChild(box);
+}
+
+/** 控えの明細を取り出す。1件でも足りなければ、復元せずにエラーにする。 */
+async function readBackupRecords(id, data) {
+  if (data.partCount === undefined) return data.records || [];
+  const snaps = await Promise.all(Array.from({ length: data.partCount }, (_, i) => getDoc(partRef(id, i))));
+  if (snaps.some((p) => !p.exists())) throw new Error('この控えは中身の一部が見つからないため、復元できません');
+  const records = snaps.flatMap((p) => JSON.parse(p.data().json));
+  if (records.length !== data.recordCount) throw new Error('この控えは件数が合わないため、復元できません');
+  return records;
 }
 
 async function pruneOldBackups() {
   try {
     const snap = await getDocs(BACKUPS_COLLECTION);
-    const docs = snap.docs.map((d) => ({ id: d.id, createdAt: d.data().createdAt || 0 }));
+    const docs = snap.docs.map((d) => ({ id: d.id, createdAt: d.data().createdAt || 0, partCount: d.data().partCount || 0 }));
     if (docs.length <= MAX_BACKUPS_TO_KEEP) return;
     docs.sort((a, b) => b.createdAt - a.createdAt);
     const toDelete = docs.slice(MAX_BACKUPS_TO_KEEP);
-    await commitInChunks(toDelete.map((d) => ({ type: 'delete', ref: doc(BACKUPS_COLLECTION, d.id) })));
+    await commitInChunks(toDelete.flatMap((d) => [
+      ...Array.from({ length: d.partCount }, (_, i) => ({ type: 'delete', ref: partRef(d.id, i) })),
+      { type: 'delete', ref: doc(BACKUPS_COLLECTION, d.id) },
+    ]));
   } catch (e) {
     console.error('tsucho-app: 古いバックアップの整理に失敗しました', e);
   }
@@ -204,13 +298,30 @@ export async function listBackupSnapshots() {
     .sort((a, b) => b.createdAt - a.createdAt);
 }
 
+/**
+ * 丸ごと入れ替える操作(復元・ファイルからの読み込み)の前に呼ぶ。サーバーの今の明細を読み直し、
+ * この画面を開いたあとにほかの端末で足された明細も、入れ替えの対象に入れる。
+ */
+export async function syncBaselineFromServer() {
+  clearTimeout(recordsWriteTimer);
+  recordsWriteTimer = null;
+  await persistRecordsNow(); // この端末の保存待ちを先に送る
+  const snap = await getDocs(RECORDS_COLLECTION);
+  recordsCache = snap.docs.map((d) => d.data());
+  rememberPersisted(snap.docs);
+}
+
 /** 指定したバックアップの内容で、現在のデータを丸ごと置き換える(復元)。復元する前にも、念のため今の状態を自動保存しておく。 */
 export async function restoreFromBackup(id) {
   const snap = await getDoc(doc(BACKUPS_COLLECTION, id));
   if (!snap.exists()) throw new Error('指定のバックアップが見つかりません');
-  await writeBackupSnapshot(`復元前の自動保存(${id} へ復元する直前)`);
   const data = snap.data();
-  saveTsuchoRecords(data.records || []);
+  const records = await readBackupRecords(id, data);
+  await syncBaselineFromServer();
+  if (!(await writeBackupSnapshot(`復元前の自動保存(${id} へ復元する直前)`))) {
+    throw new Error('今の状態の控えが取れなかったため、復元をやめました。通信を確かめて、もう一度押してください');
+  }
+  saveTsuchoRecords(records);
   saveKnownAccountsNow(data.knownAccounts || []);
   saveVerifiedBalancesNow(data.verifiedBalances || {});
   setRealEstateData(data.realEstateData || null);
@@ -424,7 +535,7 @@ export function listBankAccountNamesInRecords() {
  * @returns {Array<{name:string, count:number, total:number, firstDate:string, lastDate:string, latestBalance:number, latestBalanceDate:string, accountNumber:string}>} 件数の多い順
  */
 export function listAccountSummaries() {
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = localToday();
   const byName = {};
   const latestTieBreakKey = {}; // 同じ日付の行が複数あるとき、どちらを「最新」とみなすかの判定用
   const nextTieBreakKey = {};
@@ -550,7 +661,7 @@ export function setVerifiedBalance(accountName, balance) {
   if (!trimmedName) return;
   const all = { ...verifiedBalancesCache };
   all[trimmedName] = { balance: Number(balance) || 0, checkedAt: Date.now() };
-  saveVerifiedBalancesNow(all);
+  saveVerifiedBalancesNow(all, trimmedName);
 }
 
 // ---------------------------------------------------------------------------

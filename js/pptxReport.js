@@ -1,7 +1,7 @@
 // 「資産状況レポート」PowerPoint(.pptx)をブラウザ内で生成する。
 // index.htmlでCDNから読み込んだ window.PptxGenJS(pptxgenjsのブラウザ版バンドル)を使う。
 // ビルド不要の構成を保つため、npm経由ではなくCDN読み込みのグローバルを直接使う。
-import { listAccountSummaries, getRealEstateData } from './storage.js';
+import { listAccountSummaries, getRealEstateData } from './storage.js?v=20261224a';
 
 const NO_BANK_LABEL = '(口座・カード未設定)';
 const BANK_SUFFIX_PATTERN = /(銀行|信用金庫|信金|信用組合|農業協同組合|漁業協同組合|ろうきん|労働金庫)/;

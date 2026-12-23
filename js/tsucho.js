@@ -2,19 +2,20 @@
 // ユーザー指定の固有仕分けルール(tsuchoRules.js)で自動分類したうえで、
 // 取り込んだファイルごとに1つのfreee取込用Excel(元のファイル名.xlsx)を作成する。
 // 「保存」した明細はTsuchoTxnとしてlocalStorageに残り、下部の銀行別・口座別一覧で管理できる。
+import { localToday } from './storeLogic.js?v=20261224a';
 import {
   uid, getTsuchoRecords, upsertTsuchoRecords, deleteTsuchoRecordsBySource, deleteTsuchoRecordsByIds, deleteTsuchoRecordsByAccountName,
   getKnownAccounts, addKnownAccount, findKnownAccountByNumber, setAccountEntityType, setAccountKind,
   listBankAccountNamesInRecords, mergeBankAccountNames, findDuplicateGroups, listSourceFilesInRecords, listAccountSummaries,
   getVerifiedBalance, setVerifiedBalance, reassignSourceFileAccount, shiftSourceFileDateYears,
   getRealEstateData, listBackupSnapshots, restoreFromBackup,
-} from './storage.js';
+} from './storage.js?v=20261224a';
 import { getApiKey, setApiKey, hasApiKey } from './settings.js';
 import { isBankStatementXlsx, parseBankStatementXlsx, readBankStatementMeta } from './xlsxReader.js';
 import { analyzeBankStatementDocument } from './tsuchoAnalyzer.js';
 import { classifyTsuchoTxn, TSUCHO_CATEGORY_OPTIONS, TSUCHO_TAX_OPTIONS, defaultTaxForCategory } from './tsuchoRules.js';
 import { downloadXlsx } from './xlsxWriter.js';
-import { generateAssetReportPptx } from './pptxReport.js';
+import { generateAssetReportPptx } from './pptxReport.js?v=20261224a';
 
 const EXPORT_HEADERS = ['発生日', '取引区分（入金/出金）', '勘定科目', '決済口座', '取引先（摘要）', '品目・備考', '税区分', '金額'];
 const NO_BANK_LABEL = '(口座・カード未設定)';
@@ -708,7 +709,7 @@ export function initTsucho(root, sidebarRoot) {
     const normalAccounts = accounts.filter((a) => a.accountKind !== '借入金');
     const totalBalance = normalAccounts.reduce((sum, a) => sum + (a.latestBalance || 0), 0);
     const totalLoan = loanAccounts.reduce((sum, a) => sum + (a.latestBalance || 0), 0);
-    const todayIso = new Date().toISOString().slice(0, 10);
+    const todayIso = localToday();
 
     const accountRow = (a) => {
       const isLoan = a.accountKind === '借入金';

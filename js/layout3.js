@@ -1,6 +1,6 @@
 // 全アプリ共通の3列デザインの枠組み。通帳仕分けの画面そのもの(tsucho.js)には手を入れず、
 // 左メニューから既存のボタン(上の横並びツールバー。CSSで隠してある)を押す形で画面を切り替える。
-import { getTsuchoRecords, getKnownAccounts } from './storage.js';
+import { getTsuchoRecords, getKnownAccounts } from './storage.js?v=20261224a';
 
 const ICONS = {
   top: '<path d="M3 11 12 3l9 8"/><path d="M5 10v10h14V10"/><path d="M10 20v-6h4v6"/>',
